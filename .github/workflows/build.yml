@@ -2,45 +2,38 @@ name: Build desktop apps
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'src/**'
-      - 'src-tauri/**'
-      - 'reader/**'
-      - 'scripts/**'
-      - 'tests/**'
-      - 'package*.json'
-      - '*.config.ts'
-      - 'index.html'
-      - 'tsconfig.json'
+  workflow_call:
   pull_request:
-
+  push:
+    branches: [develop]
 permissions:
   contents: read
-
 jobs:
-  upstream:
-    name: Resolve shacl-py main
+  engine:
     runs-on: ubuntu-latest
-    outputs:
-      commit: ${{ steps.reader.outputs.commit }}
     steps:
-      - id: reader
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          repository: Shavindra/shacl-py
-          ref: main
           persist-credentials: false
-      - name: Record the reader revision
-        env:
-          REVISION: ${{ steps.reader.outputs.commit }}
-        run: echo "[shacl-py commit $REVISION](https://github.com/Shavindra/shacl-py/commit/$REVISION)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - run: python -m pip install build packaging hatchling==1.33.0
+      - run: python .github/test_beta.py
+      - run: python -m unittest discover -s tests -p test_update_engine.py
+      - run: python scripts/update_engine.py --wheel wheel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinned-engine
+          path: wheel/*.whl
+          if-no-files-found: error
+          overwrite: true
   desktop:
+    needs: engine
     name: ${{ matrix.label }}
-    needs: upstream
     env:
-      DS_VIEW_CI_SHACL_PY_COMMIT: ${{ needs.upstream.outputs.commit }}
+      DS_VIEW_ENGINE: ${{ matrix.engine }}
+      PYTHONUTF8: '1'
     strategy:
       fail-fast: false
       matrix:
@@ -69,6 +62,10 @@ jobs:
           python-version: '3.14'
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: pinned-engine
+          path: .reader-build
       - run: python -m unittest discover -s tests -p test_build_reader.py
       - name: Build the installer and check that the calling Python environment stays intact
         shell: bash
@@ -76,6 +73,7 @@ jobs:
           python -m pip freeze --all > "$RUNNER_TEMP/ds-view-host-packages.txt"
           npm run package -- --bundles ${{ matrix.bundle }}
           python -m pip freeze --all | diff -u "$RUNNER_TEMP/ds-view-host-packages.txt" -
+      - run: ${{ matrix.reader_python }} -m playwright install ${{ matrix.engine }}
       - run: ${{ matrix.reader_python }} -m unittest discover -s tests -p test_reader.py
       - run: npx playwright install ${{ matrix.engine }}
       - run: npm run test:ui -- --project ${{ matrix.engine }}
@@ -84,6 +82,7 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           if-no-files-found: error
+          overwrite: true
           path: |
             src-tauri/target/release/bundle/dmg/*.dmg
             src-tauri/target/release/bundle/nsis/*-setup.exe
