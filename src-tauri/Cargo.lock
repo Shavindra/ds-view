@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "ds-view"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "serde",
  "serde_json",

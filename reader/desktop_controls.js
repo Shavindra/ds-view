@@ -45,6 +45,27 @@ export default function ({ parentElement }) {
     },
     options,
   );
-  send("ready");
-  return () => listeners.abort();
+  // Streamlit mounts the component and the catalogue in separate React updates.
+  const observer = new MutationObserver(report);
+  function report() {
+    const failure = document.querySelector(
+      '[data-testid="stException"], [data-testid="stAlertContentError"]',
+    );
+    if (failure) send("failed", failure.textContent);
+    else if (document.querySelector(".study header")) send("ready");
+    else if (
+      document
+        .querySelector('[data-testid="stAlertContentInfo"]')
+        ?.textContent.includes("No metadata found")
+    )
+      send("failed", "No metadata found in this folder.");
+    else return;
+    observer.disconnect();
+  }
+  observer.observe(document.body, { childList: true, subtree: true });
+  report();
+  return () => {
+    observer.disconnect();
+    listeners.abort();
+  };
 }

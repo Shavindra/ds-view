@@ -7,10 +7,14 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from queue import Queue
+from threading import Thread
 from unittest.mock import patch
 
 from datalad.api import create, meta_add
+from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/catalogue"
@@ -26,36 +30,46 @@ def installed_environment():
     return {**os.environ, "PATH": system}
 
 
-class Client:
-    def __init__(self, binary):
-        self.binary = binary
-
-    def __enter__(self):
-        self.process = subprocess.Popen(
-            [self.binary],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            env=installed_environment(),
-        )
-        return self
-
-    def call(self, **message):
-        self.process.stdin.write(json.dumps(message) + "\n")
-        self.process.stdin.flush()
-        line = self.process.stdout.readline()
-        if not line:
-            raise RuntimeError(f"reader exited ({self.process.poll()})")
-        response = json.loads(line)
-        if "error" in response:
-            raise ValueError(response["error"])
-        return response["value"]
-
-    def __exit__(self, *_):
-        self.process.stdin.close()
-        self.process.stdout.close()
-        self.process.wait(timeout=30)
+@contextmanager
+def viewer(binary, root, *, invalid=False):
+    with subprocess.Popen(
+        [binary, "--view", str(root)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        env=installed_environment(),
+    ) as process:
+        try:
+            output = Queue()
+            Thread(
+                target=lambda: output.put(process.stdout.readline()), daemon=True
+            ).start()
+            info = json.loads(output.get(timeout=60))
+            if invalid:
+                assert "error" in info, info
+                yield info["error"]
+                return
+            assert "url" in info, info
+            with sync_playwright() as pw:
+                engine = getattr(pw, os.environ.get("DS_VIEW_ENGINE", "chromium"))
+                browser = engine.launch(
+                    executable_path=os.environ.get("DS_CHROMIUM_PATH")
+                )
+                try:
+                    page = browser.new_page()
+                    page.goto(
+                        info["url"] + "?embed=true", wait_until="domcontentloaded"
+                    )
+                    expect(page.locator(".study header")).to_be_visible(timeout=45000)
+                    yield page
+                finally:
+                    browser.close()
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=25)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
 
 
 def check_store(binary, workspace):
@@ -101,20 +115,12 @@ def check_store(binary, workspace):
             }
 
         before = fingerprint()
-        with Client(binary) as reader:
-            model = reader.call(op="open", root=str(root))
-            assert not model["warnings"], model["warnings"]
-            entry = next(
-                r for r in model["records"] if r["title"] == "Stored observations"
-            )
-            params = {"id": entry["id"], "session": model["session"], "folder": "."}
-            rows = reader.call(op="files", **params)["rows"]
-            assert any(r["path"] == filename and r["local"] for r in rows), rows
-            detail = reader.call(op="file", path=filename, preview=True, **params)
-            assert detail["metadata"][0]["extracted_metadata"]["unit"] == "metre", (
-                detail
-            )
-            assert detail["preview"].splitlines() == ["value", "5"], detail
+        with viewer(binary, root) as page:
+            expect(page.locator(".study")).to_contain_text("Stored observations")
+            page.get_by_role("link", name=filename).click()
+            page.get_by_role("link", name="Open page").click()
+            expect(page.locator(".filepage pre").last).to_contain_text("metre")
+            expect(page.locator(".filepage")).to_contain_text("value")
         assert fingerprint() == before, "Browsing modified the DataLad project"
 
 
@@ -140,26 +146,19 @@ class ReaderTests(unittest.TestCase):
             obj.parent.mkdir(parents=True)
             path.rename(obj)
             path.symlink_to(os.path.relpath(obj, path.parent))
-            with Client(self.binary) as reader:
-                model = reader.call(op="open", root=str(root))
-                entry = next(
-                    r for r in model["records"] if r["title"] == "Station readings"
-                )
-                params = {
-                    "session": model["session"],
-                    "id": entry["id"],
-                    "folder": ".",
-                    "path": path.name,
-                    "preview": True,
-                }
-                self.assertEqual(
-                    reader.call(op="file", **params)["preview"], body.decode()
-                )
+            with viewer(self.binary, root) as page:
+                page.locator(".study header").get_by_role("link", name="Papers").click()
+                page.get_by_role("link", name=path.name).click()
+                expect(page.locator(".drawer")).to_contain_text("Local")
                 path.unlink()
                 external = Path(work) / "unrelated.csv"
-                external.write_bytes(body)
+                external.write_bytes(b"SECRET,hidden\n8,9\n")
                 path.symlink_to(external)
-                self.assertFalse(reader.call(op="file", **params)["canPreview"])
+                page.reload(wait_until="domcontentloaded")
+                expect(
+                    page.locator(".study header, [data-testid=stAlert]").first
+                ).to_be_visible(timeout=20000)
+                expect(page.locator("body")).not_to_contain_text("SECRET")
 
     def test_unavailable_annex_pointer(self):
         with tempfile.TemporaryDirectory() as work:
@@ -168,48 +167,63 @@ class ReaderTests(unittest.TestCase):
             path = root / "paper/raw/readings.csv"
             pointer = b"/annex/objects/SHA256E-s5--" + b"0" * 64 + b".csv\n"
             path.write_bytes(pointer)
-            with Client(self.binary) as reader:
-                model = reader.call(op="open", root=str(root))
-                entry = next(
-                    r for r in model["records"] if r["title"] == "Station readings"
-                )
-                params = {"session": model["session"], "id": entry["id"], "folder": "."}
-                rows = reader.call(op="files", **params)["rows"]
-                self.assertFalse(
-                    next(r for r in rows if r["path"] == path.name)["local"]
-                )
-                detail = reader.call(op="file", path=path.name, preview=True, **params)
-                self.assertFalse(detail["canPreview"])
-                self.assertIsNone(detail["preview"])
+            with viewer(self.binary, root) as page:
+                page.locator(".study header").get_by_role("link", name="Papers").click()
+                page.get_by_role("link", name=path.name).click()
+                expect(page.locator(".drawer")).to_contain_text("Remote (annexed)")
             self.assertEqual(path.read_bytes(), pointer)
 
-    def test_catalogue_links_and_selection(self):
-        with Client(self.binary) as reader:
-            model = reader.call(op="open", root=str(FIXTURE))
-            self.assertEqual(model["warnings"], [])
-            entries = {r["title"]: r for r in model["records"]}
-            paper = entries["Shoreline survey"]
-            for title in ("Station readings", "Station means"):
-                self.assertIn(entries[title]["id"], paper["links"])
-            session = model["session"]
-            self.assertIn(
-                paper["id"],
-                reader.call(op="search", session=session, term="readings.csv"),
-            )
-            with self.assertRaisesRegex(ValueError, "outside"):
-                reader.call(
-                    op="file",
-                    session=session,
-                    id=entries["Station means"]["id"],
-                    folder=".",
-                    path="../raw/readings.csv",
-                    preview=True,
+    def test_invalid_project_has_no_success_handshake(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / ".shacl-py").mkdir()
+            (root / ".shacl-py/config.yaml").write_text("template: missing.yaml\n")
+            with viewer(self.binary, root, invalid=True) as error:
+                self.assertIn("missing.yaml", error)
+
+    def test_typed_collections_and_attachments(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / ".shacl-py").mkdir()
+            (root / ".shacl-py/config.yaml").write_text("""template: generic
+catalogue_sync: {provider: deliberately-absent}
+collections:
+  tools: {data: records.yaml, schema: records.json, records: tools}
+  guides: {data: records.yaml, schema: records.json, records: guides}
+relationships:
+  - {from: tools, field: guide, to: guides, label: Uses}
+""")
+            (root / "records.json").write_text('{"type":"object"}')
+            (root / "records.yaml").write_text("""tools:
+  - {id: 1, name: Compass, guide: 1, attachments: [manual.pdf]}
+guides:
+  - {id: 1, name: Field guide}
+""")
+            (root / "manual.pdf").write_bytes(b"%PDF-1.7\n")
+            with (
+                patch.dict(os.environ, {"SHACL_PY_AUTO_SYNC": "1"}),
+                viewer(self.binary, root) as page,
+            ):
+                expect(page.get_by_role("button", name="Open PDF")).to_be_visible()
+                expect(page.locator("body")).not_to_contain_text("Catalogue sync")
+                page.locator(".record-links a").click()
+                expect(page.get_by_role("heading", name="Field guide")).to_be_visible()
+                page.get_by_role("link", name="Graph", exact=True).click()
+                expect(page.locator("a.node")).to_have_count(2, timeout=45000)
+
+    def test_dataset_page_preserves_distinct_ids(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "metadata.yaml").write_text("""catalogue:
+  project: {pid: 'urn:p'}
+  datasets:
+    - {pid: 'urn:a', title: Raw, source_url: 'https://example.org/shared'}
+    - {pid: 'urn:b', title: Derived, source_url: 'https://example.org/shared', source_datasets: ['urn:a']}
+""")
+            with viewer(self.binary, root) as page:
+                expect(page.locator("aside .record-title")).to_have_text(
+                    ["Raw", "Derived"]
                 )
-            with self.assertRaises(ValueError):
-                reader.call(op="open", root=str(FIXTURE / "missing"))
-            self.assertTrue(reader.call(op="source", session=session, id=paper["id"]))
-            refreshed = reader.call(op="refresh", session=session)
-            self.assertNotEqual(refreshed["session"], session)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
@@ -23,7 +23,7 @@ enum Ready {
     Error { error: String },
 }
 
-struct Viewer(Child);
+struct Viewer(Child, String);
 
 impl Viewer {
     fn open(root: PathBuf) -> Result<(Self, Project), String> {
@@ -36,6 +36,11 @@ impl Viewer {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         let mut viewer = Self(
             command
                 .arg("--view")
@@ -45,18 +50,23 @@ impl Viewer {
                 .stderr(Stdio::inherit())
                 .spawn()
                 .map_err(|e| format!("Could not start the catalogue viewer: {e}"))?,
+            String::new(),
         );
-        let mut line = String::new();
         let output = viewer.0.stdout.take().expect("piped stdout");
-        if BufReader::new(output)
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
-            return Err("The catalogue viewer stopped before opening the project.".into());
-        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(BufReader::new(output).lines().next());
+        });
+        let line = rx
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| "The viewer did not start within 60 seconds.")?
+            .ok_or("The catalogue viewer stopped before opening the project.")?
+            .map_err(|e| e.to_string())?;
         match serde_json::from_str(&line).map_err(|e| format!("Invalid viewer response: {e}"))? {
-            Ready::Project(project) => Ok((viewer, project)),
+            Ready::Project(project) => {
+                viewer.1 = project.url.clone();
+                Ok((viewer, project))
+            }
             Ready::Error { error } => Err(error),
         }
     }
@@ -74,21 +84,53 @@ impl Drop for Viewer {
                 Err(_) => break,
             }
         }
+        // The one-file sidecar has a bootloader and a Python child.
+        #[cfg(unix)]
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", self.0.id())])
+            .status();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = Command::new("taskkill.exe")
+                .creation_flags(0x08000000)
+                .args(["/T", "/F", "/PID", &self.0.id().to_string()])
+                .status();
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
 #[derive(Default)]
-struct CurrentViewer(Mutex<Option<Viewer>>);
+struct Sessions {
+    active: Option<Viewer>,
+    pending: Option<Viewer>,
+    last_path: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct CurrentViewer(Mutex<Sessions>);
 
 #[derive(Default)]
 struct InitialFolder(Mutex<Option<PathBuf>>);
 
 #[tauri::command]
-async fn open_project(app: AppHandle, initial: bool) -> Result<Option<Project>, String> {
+async fn open_project(
+    app: AppHandle,
+    initial: bool,
+    retry: bool,
+) -> Result<Option<Project>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let path = if initial {
+        let state = app.state::<CurrentViewer>();
+        let path = if retry {
+            state
+                .0
+                .lock()
+                .map_err(|_| "Viewer lock unavailable")?
+                .last_path
+                .clone()
+        } else if initial {
             app.state::<InitialFolder>()
                 .0
                 .lock()
@@ -103,19 +145,70 @@ async fn open_project(app: AppHandle, initial: bool) -> Result<Option<Project>, 
                 .transpose()?
         };
         let Some(root) = path else { return Ok(None) };
-        // Keep the open project usable when the picker is cancelled or the new viewer fails.
-        let (viewer, project) = Viewer::open(root)?;
-        let previous = app
-            .state::<CurrentViewer>()
+        state
             .0
             .lock()
             .map_err(|_| "Viewer lock unavailable")?
+            .last_path = Some(root.clone());
+        let (viewer, project) = Viewer::open(root)?;
+        // Keep serving the current frame until the replacement renders successfully.
+        let previous = state
+            .0
+            .lock()
+            .map_err(|_| "Viewer lock unavailable")?
+            .pending
             .replace(viewer);
         drop(previous);
         Ok(Some(project))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn finish_open(app: AppHandle, url: String, accept: bool) -> Result<(), String> {
+    let previous = {
+        let state = app.state::<CurrentViewer>();
+        let mut sessions = state.0.lock().map_err(|_| "Viewer lock unavailable")?;
+        let Some(candidate) = sessions.pending.as_mut().filter(|v| v.1 == url) else {
+            return Err("The project selection has changed.".into());
+        };
+        if accept && candidate.0.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Err("The viewer stopped before rendering.".into());
+        }
+        let candidate = sessions.pending.take();
+        if accept {
+            std::mem::replace(&mut sessions.active, candidate)
+        } else {
+            candidate
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || drop(previous));
+    Ok(())
+}
+
+#[tauri::command]
+fn viewer_alive(app: AppHandle, url: String) -> Result<bool, String> {
+    let state = app.state::<CurrentViewer>();
+    let mut sessions = state.0.lock().map_err(|_| "Viewer lock unavailable")?;
+    let Sessions {
+        active, pending, ..
+    } = &mut *sessions;
+    for viewer in [active, pending].into_iter().flatten() {
+        if viewer.1 == url {
+            return viewer
+                .0
+                .try_wait()
+                .map(|status| status.is_none())
+                .map_err(|e| e.to_string());
+        }
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn build_info() -> &'static str {
+    include_str!("../../.reader-build/build-info.json")
 }
 
 fn main() {
@@ -128,13 +221,19 @@ fn main() {
         .manage(InitialFolder(Mutex::new(initial)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![open_project])
+        .invoke_handler(tauri::generate_handler![
+            open_project,
+            finish_open,
+            viewer_alive,
+            build_info
+        ])
         .build(tauri::generate_context!())
         .expect("could not start DS View");
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {
             if let Ok(mut viewer) = app.state::<CurrentViewer>().0.lock() {
-                viewer.take();
+                viewer.pending.take();
+                viewer.active.take();
             }
         }
     });

@@ -32,6 +32,10 @@ test("the desktop shell opens the bundled shacl-py catalogue", async ({
           outbound.push(args.url!);
           return;
         }
+        if (command === "finish_open") return;
+        if (command === "viewer_alive") return viewer?.exitCode === null;
+        if (command === "build_info")
+          return readFileSync(".reader-build/build-info.json", "utf8");
         if (command !== "open_project")
           throw new Error(`Unknown command ${command}`);
         if (args.initial || viewer) return null;
@@ -59,6 +63,14 @@ test("the desktop shell opens the bundled shacl-py catalogue", async ({
       });
     });
     await page.goto("/");
+    await page.getByRole("button", { name: "About" }).click();
+    const info = JSON.parse(
+      readFileSync(".reader-build/build-info.json", "utf8"),
+    );
+    for (const value of Object.values(info)) {
+      await expect(page.getByRole("dialog")).toContainText(String(value));
+    }
+    await page.getByRole("button", { name: "Close", exact: true }).click();
     await page.getByRole("button", { name: "Open project folder" }).click();
     const catalogue = page.frameLocator('iframe[title="Project catalogue"]');
     await expect(
@@ -117,7 +129,7 @@ test("the desktop shell opens the bundled shacl-py catalogue", async ({
       .click();
     // The frozen runtime loads the graph component on its first visit.
     const graph = catalogue.getByRole("group", {
-      name: "Network of papers, datasets and labels",
+      name: "Network of catalogue records",
     });
     await expect(graph.locator("a.node").first()).toBeVisible({
       timeout: 45000,
@@ -143,4 +155,87 @@ test("the desktop shell opens the bundled shacl-py catalogue", async ({
     await exit;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("failed, stalled and exited viewers support retry without losing the previous project", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await page.route("http://127.0.0.1:8502/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const action = path === "/bad/" ? "failed" : "ready";
+    return route.fulfill({
+      contentType: "text/html",
+      body:
+        "<h1>" +
+        path +
+        "</h1>" +
+        (path === "/stall/"
+          ? ""
+          : '<script>parent.postMessage({source:"ds-view", action:"' +
+            action +
+            '", value:"Invalid manifest"}, "*")</script>'),
+    });
+  });
+  const calls: string[] = [];
+  let alive = true;
+  const folders = ["original", "bad", "stall", "replacement", "restored"];
+  await page.exposeFunction(
+    "sessionIPC",
+    (cmd: string, args: { retry?: boolean; accept?: boolean }) => {
+      if (cmd === "open_project") {
+        const name = folders.shift()!;
+        calls.push((args.retry ? "retry " : "open ") + name);
+        return {
+          title: "Test",
+          name,
+          url: "http://127.0.0.1:8502/" + name + "/",
+        };
+      }
+      if (cmd === "finish_open") calls.push(args.accept ? "accept" : "abort");
+      if (cmd === "viewer_alive") return alive;
+    },
+  );
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke: (cmd: string, args: object) =>
+          (window as any).sessionIPC(cmd, args),
+      },
+    });
+  });
+  await page.goto("/");
+  const active = page.locator(".project-name");
+  await expect(active).toHaveText("original");
+  await page.getByText("Open project folder").click();
+  await expect(page.getByRole("alert")).toContainText("Invalid manifest");
+  await expect(active).toHaveText("original");
+  await page.getByText("Open project folder").click();
+  await expect(page.frameLocator(".loading-frame").locator("h1")).toHaveText(
+    "/stall/",
+  );
+  await page.clock.fastForward(61000);
+  await expect(page.getByRole("alert")).toContainText("60 seconds");
+  await expect(active).toHaveText("original");
+  await page.getByRole("button", { name: "Retry" }).click();
+  await expect(active).toHaveText("replacement");
+  alive = false;
+  await page.clock.fastForward(2100);
+  await expect(page.getByRole("alert")).toContainText("stopped");
+  alive = true;
+  await page.getByRole("button", { name: "Retry" }).click();
+  await expect(active).toHaveText("restored");
+  expect(calls).toEqual([
+    "open original",
+    "accept",
+    "open bad",
+    "abort",
+    "open stall",
+    "abort",
+    "retry replacement",
+    "accept",
+    "retry restored",
+    "accept",
+  ]);
 });

@@ -17,6 +17,7 @@ async def serve_project(root, protocol, control_fd):
     import streamlit as st
     import uvicorn
     from shacl_py.branding import branding
+    from shacl_py.project import load_project
     from starlette.middleware import Middleware
     from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -26,6 +27,7 @@ async def serve_project(root, protocol, control_fd):
         importlib.import_module("pandas")
         importlib.import_module("pyarrow")
 
+    load_project(root)
     theme = branding(root)
     token = secrets.token_hex(24)
     with socket.create_server(("127.0.0.1", 0)) as listener:
@@ -106,6 +108,8 @@ def run(path):
             raise ValueError("Choose a project folder.")
         os.environ["SHACL_PY_ROOT"] = str(root)
         os.environ["SHACL_PY_METALAD"] = "0"
+        os.environ["SHACL_PY_LOCAL_DESKTOP"] = "1"
+        os.environ.pop("SHACL_PY_AUTO_SYNC", None)
         os.chdir(Path(__file__).resolve().parent)
         # A blocking read holds the Windows CRT descriptor lock. Give the
         # lifetime pipe its own descriptor and leave stdin free for libraries.

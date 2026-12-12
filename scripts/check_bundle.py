@@ -18,20 +18,17 @@ from test_reader import check_store, installed_environment
 def smoke(install, tmp):
     win = os.name == "nt"
     helper = next(install.rglob("ds-reader.exe" if win else "ds-reader"))
-    expected = (
-        os.environ.get("DS_VIEW_CI_SHACL_PY_COMMIT")
-        or (ROOT / ".reader-build/shacl-py-commit.txt")
-        .read_text(encoding="ascii")
-        .strip()
+    expected = json.loads(
+        (ROOT / ".reader-build/build-info.json").read_text(encoding="utf-8")
     )
-    actual = subprocess.check_output(
-        [str(helper), "--shacl-py-commit"], text=True, env=installed_environment()
-    ).strip()
-    if actual != expected:
-        raise RuntimeError(
-            f"Installed shacl-py commit {actual!r} differs from {expected}."
+    actual = json.loads(
+        subprocess.check_output(
+            [str(helper), "--build-info"], text=True, env=installed_environment()
         )
-    print(f"Verified installed shacl-py commit {actual}")
+    )
+    if actual != expected or actual["revision"] == "local-candidate":
+        raise RuntimeError(f"Unverified installer build: {actual}")
+    print(f"Verified installer build {actual}")
     check_store(helper, tmp)
     if win:
         app = next(
