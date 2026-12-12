@@ -1,0 +1,90 @@
+name: Publish desktop installers
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  pull-requests: read
+concurrency: publish-beta
+jobs:
+  authorize:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/beta.py gate
+      - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.tag != ''
+        with:
+          name: release-notes
+          path: release-notes.md
+          overwrite: true
+  verify:
+    needs: authorize
+    if: needs.authorize.outputs.tag != ''
+    uses: ./.github/workflows/build.yml
+  release:
+    needs: [authorize, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: DS-View-*
+          path: assets
+          merge-multiple: true
+      - name: Publish verified artefacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.authorize.outputs.tag }}
+        run: |
+          shopt -s globstar nullglob
+          mac=(assets/**/*.dmg)
+          win=(assets/**/*-setup.exe)
+          test "${#mac[@]}" -eq 1
+          test "${#win[@]}" -eq 1
+          mkdir upload
+          cp "${mac[0]}" "upload/DS-View-$TAG-macOS-arm64.dmg"
+          cp "${win[0]}" "upload/DS-View-$TAG-Windows-x64-setup.exe"
+          (cd upload && sha256sum * > SHA256SUMS)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
+            gh release download "$TAG" --dir prior
+            diff -qr prior upload
+          else
+            gh release create "$TAG" upload/* --target "$GITHUB_SHA" --prerelease --title "$TAG" --notes-file release-notes.md
+          fi
+  sync:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@v2
+        id: app
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open a PR to carry release metadata back to develop
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$(gh pr list --base develop --head main --json number --jq '.[0].number')" ]; then
+            gh pr create --base develop --head main --title 'chore(sync): bring release metadata back to develop' --body 'Merge with a merge commit to retain release history.'
+          fi

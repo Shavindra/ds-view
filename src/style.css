@@ -86,3 +86,27 @@ iframe {
   color: white;
   padding: 8px 16px;
 }
+.loading-frame {
+  position: absolute;
+  inset: 36px 0 0;
+  height: calc(100dvh - 36px);
+  visibility: hidden;
+  pointer-events: none;
+}
+dialog {
+  margin: 60px auto;
+  max-width: 480px;
+  padding: 24px;
+  border: 1px solid #dedede;
+  box-shadow: 0 12px 40px #0002;
+  z-index: 1;
+}
+dialog code {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.error span {
+  flex: 1;
+  max-height: 7em;
+  overflow: auto;
+}

@@ -1,7 +1,9 @@
-"""Build the native Tauri sidecar from the current shacl-py main commit."""
+"""Build the native Tauri sidecar from the pinned shacl-py wheel."""
 
 import argparse
 import base64
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -10,31 +12,65 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-READER_REPO = "https://github.com/Shavindra/shacl-py.git"
+LOCK = ROOT / "reader/shacl-py.json"
 
 
-def main_commit():
-    # A single checkout selects the same upstream revision for both CI runners.
-    commit = os.environ.get("DS_VIEW_CI_SHACL_PY_COMMIT")
-    if commit is None:
-        try:
-            ref = subprocess.check_output(
-                ["git", "ls-remote", "--exit-code", READER_REPO, "refs/heads/main"],
-                text=True,
-                stderr=subprocess.PIPE,
-            )
-        except FileNotFoundError:
-            raise SystemExit("Install Git to fetch shacl-py/main.") from None
-        except subprocess.CalledProcessError as error:
+def wheel_info(build):
+    pin = json.loads(LOCK.read_text(encoding="utf-8"))
+    version = pin["version"]
+    filename = f"shacl_py-{version}-py3-none-any.whl"
+    local = os.environ.get("DS_VIEW_CANDIDATE_WHEEL")
+    if local:
+        if os.environ.get("CI"):
+            raise SystemExit("Local candidate wheels are disabled in CI")
+        wheel = Path(local).resolve(strict=True)
+        if wheel.name != filename:
+            raise SystemExit(f"Expected {filename}")
+        revision = "local-candidate"
+    else:
+        if not (
+            re.fullmatch("[0-9a-f]{64}", pin.get("sha256", ""))
+            and re.fullmatch("[0-9a-f]{40}", pin.get("revision", ""))
+        ):
             raise SystemExit(
-                f"Could not fetch shacl-py/main. {error.stderr.strip()}"
-            ) from None
-        commit, _, name = ref.strip().partition("\t")
-        if name != "refs/heads/main":
-            raise SystemExit("Git did not return refs/heads/main for shacl-py.")
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise SystemExit("Expected a full Git commit for shacl-py/main.")
-    return commit
+                "Missing published wheel lock. Run python scripts/update_engine.py --pin after the upstream release."
+            )
+        revision = pin["revision"]
+        wheel = build / filename
+        if pin.get("candidate") and os.environ.get("GITHUB_REF") == "refs/heads/main":
+            raise SystemExit("Cannot release a candidate reader")
+        if not wheel.exists() and pin.get("candidate"):
+            raise SystemExit(
+                "Build the preflight wheel with python scripts/update_engine.py --wheel .reader-build"
+            )
+        if not wheel.exists():
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "download",
+                    "--no-deps",
+                    "--only-binary=:all:",
+                    "--index-url",
+                    "https://pypi.org/simple",
+                    "--dest",
+                    str(build),
+                    f"shacl-py=={version}",
+                ],
+                check=True,
+            )
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    if not local and digest != pin["sha256"]:
+        raise SystemExit(f"SHA256 mismatch for {filename}")
+    return wheel, {
+        "ds_view": json.loads((ROOT / "package.json").read_text(encoding="utf-8"))[
+            "version"
+        ],
+        "shacl_py": version,
+        "revision": revision,
+        "sha256": digest,
+    }
 
 
 def git_options():
@@ -103,35 +139,44 @@ def desktop_assets(build):
     ]
 
 
-def reader_python(build, commit, *, installed_only):
+def reader_python(build, wheel, info, *, installed_only):
     env = build / "venv"
     python = (
         Path(sys.executable)
         if installed_only
         else env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     )
-    pip = [str(python), "-I", "-m", "pip", "install"]
+    pip = [str(python), "-I", "-m", "pip"]
     if not installed_only:
-        subprocess.run([sys.executable, "-I", "-m", "venv", str(env)], check=True)
-        subprocess.run([*pip, "-r", str(ROOT / "reader/requirements.txt")], check=True)
-    installed = subprocess.check_output(
-        [str(python), "-I", str(ROOT / "reader/shacl_revision.py")], text=True
-    ).strip()
-    if installed != commit:
-        if installed_only:
-            raise SystemExit(
-                f"This interpreter does not have shacl-py commit {commit}. Rerun without --installed to use the project's build environment."
-            )
-        # Two upstream commits can declare the same package version.
+        subprocess.run(
+            [sys.executable, "-I", "-m", "venv", "--clear", str(env)], check=True
+        )
         subprocess.run(
             [
                 *pip,
-                "--no-deps",
-                "--force-reinstall",
-                f"shacl-py @ git+{READER_REPO}@{commit}",
+                "install",
+                "--require-hashes",
+                "-r",
+                str(ROOT / "reader/requirements.txt"),
             ],
             check=True,
         )
+        subprocess.run([*pip, "install", "--no-deps", f"{wheel}[research]"], check=True)
+    installed = subprocess.check_output(
+        [
+            str(python),
+            "-I",
+            "-c",
+            (
+                "from importlib.metadata import distribution; import json; "
+                "d=distribution('shacl-py'); print(d.version, json.loads(d.read_text('direct_url.json') or '{}').get('archive_info',{}).get('hashes',{}).get('sha256'))"
+            ),
+        ],
+        text=True,
+    ).strip()
+    if installed != f"{info['shacl_py']} {info['sha256']}":
+        raise SystemExit("Unexpected installed wheel. Rerun without --installed.")
+    subprocess.run([*pip, "check"], check=True)
     return python
 
 
@@ -140,15 +185,21 @@ def main():
     parser.add_argument(
         "--installed",
         action="store_true",
-        help="Use this interpreter's dependencies if its shacl-py commit matches main",
+        help="Use this interpreter's dependencies if the installed wheel matches the lock",
+    )
+    parser.add_argument(
+        "--target", help="Native host triple for sidecar-only builds without Rust"
     )
     args = parser.parse_args()
     if sys.version_info[:2] != (3, 14):
         parser.error("Build with Python 3.14.")
     try:
-        target = subprocess.check_output(
-            ["rustc", "--print", "host-tuple"], stderr=subprocess.PIPE, text=True
-        ).strip()
+        target = (
+            args.target
+            or subprocess.check_output(
+                ["rustc", "--print", "host-tuple"], stderr=subprocess.PIPE, text=True
+            ).strip()
+        )
     except FileNotFoundError:
         parser.error(
             "The Rust compiler (rustc) is missing from PATH. Install stable Rust from "
@@ -158,18 +209,27 @@ def main():
         parser.error(
             f"Could not determine the Rust host target. {error.stderr.strip()}"
         )
-    commit = main_commit()
-    print(f"Building with shacl-py/main at {commit}", flush=True)
-    git_args = git_options()
     build = ROOT / ".reader-build"
-    python = reader_python(build, commit, installed_only=args.installed)
-    stamp = build / "shacl-py-commit.txt"
+    build.mkdir(exist_ok=True)
+    wheel, info = wheel_info(build)
+    print(f"Building with {info}", flush=True)
+    git_args = git_options()
+    python = reader_python(build, wheel, info, installed_only=args.installed)
+    stamp = build / "build-info.json"
+    stamp.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     suffix = ".exe" if os.name == "nt" else ""
     cmd = [
         str(python),
         "-m",
         "PyInstaller",
         "--noconfirm",
+        "--clean",
+        "--add-data",
+        f"{stamp}:.",
+        "--exclude-module",
+        "playwright",
+        "--collect-data",
+        "rfc3987_syntax",
         "--onefile",
         "--name",
         "ds-reader",
@@ -208,22 +268,17 @@ def main():
         "--exclude-module",
         "pytest",
     ]
-    if not stamp.is_file() or stamp.read_text(encoding="ascii").strip() != commit:
-        cmd.append("--clean")
     cmd.append(str(ROOT / "reader/main.py"))
     subprocess.run(cmd, check=True)
     frozen = build / "dist" / f"ds-reader{suffix}"
-    actual = subprocess.check_output(
-        [str(frozen), "--shacl-py-commit"], text=True
-    ).strip()
-    if actual != commit:
-        raise SystemExit(
-            f"The reader reports shacl-py commit {actual!r}. Expected {commit}."
-        )
+    actual = json.loads(
+        subprocess.check_output([str(frozen), "--build-info"], text=True)
+    )
+    if actual != info:
+        raise SystemExit(f"The reader reports unexpected build information {actual!r}")
     dest = ROOT / "src-tauri/binaries" / f"ds-reader-{target}{suffix}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(frozen, dest)
-    stamp.write_text(commit + "\n", encoding="ascii")
     print(f"Bundled shacl-py {actual} in {dest}")
 
 

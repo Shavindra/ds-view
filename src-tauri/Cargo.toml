@@ -1,6 +1,6 @@
 [package]
 name = "ds-view"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 description = "Desktop viewer for DataLad projects"
 edition = "2021"
 license = "MIT"

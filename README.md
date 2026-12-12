@@ -6,7 +6,12 @@ DS View opens the same catalogue interface as shacl-py inside a Tauri desktop wi
 
 ## Install
 
-Download the build for your platform from the latest successful [desktop build](https://github.com/Shavindra/ds-view/actions/workflows/build.yml). Unzip the downloaded artifact. On macOS (Apple Silicon), open the DMG and drag DS View into Applications. On Windows (x64), run the setup executable. These development builds are unsigned. The Windows installer handles WebView2 when needed.
+Download the DMG for Apple Silicon or the Windows x64 setup executable from
+[GitHub Releases](https://github.com/Shavindra/ds-view/releases). Check the
+file's SHA256 against `SHA256SUMS` before installing. Drag the macOS app to
+Applications or run the Windows installer. Beta builds are unsigned.
+Use **About** to see the DS View and shacl-py versions, upstream commit and wheel
+hash. **View releases** opens the download page for manual updates.
 
 Choose **Open project folder** to browse the catalogue. The desktop app includes the reference list, paper figures, methods, terms, project collections and interactive graph from the bundled shacl-py revision. The app includes Python, DataLad, MetaLad and a private Git executable for reading metadata. It works independently of other DataLad or Git installations. The viewer reads stored dataset and file metadata, shows local availability and never runs `datalad get`. Use **Refresh** to reread the project after changing metadata with the CLI.
 
@@ -23,10 +28,41 @@ npm ci
 npm run desktop
 ```
 
-Both `npm run desktop` and `npm run package` fetch the current commit of [shacl-py main](https://github.com/Shavindra/shacl-py/tree/main) and build the reader in `.reader-build/venv`. You can run either command from an active Conda or Python environment. Each build prints the full Git commit, verifies it in the compiled reader and saves it in `.reader-build/shacl-py-commit.txt`. Source builds require access to GitHub. Installed apps use their bundled reader offline.
+Both `npm run desktop` and `npm run package` use the pinned shacl-py research
+wheel in `reader/shacl-py.json`. The build checks its SHA256 and installs
+hash-locked dependencies into `.reader-build/venv`. Inspect the result with
+`ds-reader --build-info`. The viewer command is `ds-reader --view FOLDER`.
+Opening an attachment requires a click. Project sync providers stay disabled.
 
-Use `npm run package -- --bundles dmg` on macOS or `npm run package -- --bundles nsis` on Windows. The installer goes in `src-tauri/target/release/bundle/`. GitHub Actions selects one upstream commit for both platforms, links it in the run summary and checks each installed reader against that commit and a real MetaLad store.
+While the first engine beta is awaiting publication, prepare the exact candidate
+before running `npm run desktop` or `npm run package`.
 
-The desktop shell handles the folder picker, refresh and links to the system browser. Each selected project opens a read-only shacl-py viewer on a private loopback address. Closing the window or switching projects stops that viewer. The app bundles IBM Plex Sans, IBM Plex Mono and Source Serif 4 for offline use. The project can customise the header through its existing `.shacl-py/config.yaml`.
+~~~sh
+python -m pip install build packaging hatchling==1.33.0
+python scripts/update_engine.py --wheel .reader-build
+~~~
+
+For an installer use `npm run package -- --bundles dmg` on macOS or
+`npm run package -- --bundles nsis` on Windows. The installer goes in
+`src-tauri/target/release/bundle/`. CI tests both the installed viewer
+and a real MetaLad store. Release jobs reject unpublished candidate wheels.
+
+The desktop shell handles the folder picker, refresh and links to the system browser. Each selected project opens a read-only shacl-py viewer on a private loopback address. The current project stays open until a replacement has rendered. If startup stalls or the process exits, use **Retry** to reopen the last selection. Closing the window stops both readers. The app bundles IBM Plex Sans, IBM Plex Mono and Source Serif 4 for offline use. The project can customise the header through its existing `.shacl-py/config.yaml`.
 
 The embedded Git build comes from [Dugite Native 2.56.1](https://github.com/desktop/dugite-native/tree/v2.56.1). Its matching sources are [Git](https://github.com/git/git/tree/v2.56.1) and [Git for Windows](https://github.com/git-for-windows/git). The app includes the [Git licence](licenses/git-COPYING.txt).
+
+## Releases
+
+Target `develop` for feature PRs and use Conventional Commit subjects.
+Configure the GitHub App with the `RELEASE_APP_ID` variable and
+`RELEASE_APP_PRIVATE_KEY` secret and grant contents and pull requests write
+access. Set `develop` as the default branch for scheduled dependency checks.
+The daily check proposes an exact PyPI pin, verified against the upstream
+GitHub release. Once the first stable engine is selected, updates stay stable.
+Regenerate the transitive dependency lock using the command in its header.
+
+Pushes to `develop` update `release/beta` for review against `main` after
+the engine has been published. The first release is `v0.1.0-beta.1`. Each
+accepted release increments the independent beta number. The release PR merge
+runs both installation checks before publishing the installers and SHA256SUMS
+to GitHub Releases. Merge the subsequent sync PR into `develop` with a merge commit.
