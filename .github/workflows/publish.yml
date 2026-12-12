@@ -53,10 +53,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.authorize.outputs.tag }}
         run: |
-          find assets -type f -print
+          shopt -s globstar nullglob
+          mac=(assets/**/*.dmg)
+          win=(assets/**/*-setup.exe)
+          test "${#mac[@]}" -eq 1
+          test "${#win[@]}" -eq 1
           mkdir upload
-          find assets -type f -exec cp {} upload/ \;
-          test "$(find upload -type f | wc -l)" -eq 2
+          cp "${mac[0]}" "upload/DS-View-$TAG-macOS-arm64.dmg"
+          cp "${win[0]}" "upload/DS-View-$TAG-Windows-x64-setup.exe"
           (cd upload && sha256sum * > SHA256SUMS)
           if gh release view "$TAG" >/dev/null 2>&1; then
             test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
